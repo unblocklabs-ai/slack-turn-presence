@@ -25,6 +25,19 @@ export type ResolvedSlackTurnPresenceConfig = {
   nudgeText: string;
 };
 
+export type SteerActiveRunInput = {
+  sessionKey: string;
+  text: string;
+  idempotencyKey?: string;
+  displayText?: string;
+};
+
+export type SteerActiveRunResult = {
+  steered: boolean;
+  runId?: string;
+  reason?: string;
+};
+
 export type PluginApi = {
   logger: Logger;
   pluginConfig?: SlackTurnPresenceConfig;
@@ -44,6 +57,7 @@ export type PluginApi = {
   }) => Promise<unknown>;
   session?: {
     workflow?: {
+      steerActiveRun?: (input: SteerActiveRunInput) => Promise<SteerActiveRunResult>;
       enqueueNextTurnInjection?: PluginApi["enqueueNextTurnInjection"];
     };
   };
@@ -128,8 +142,8 @@ export type SharedState = {
 type NextTurnInjection = Parameters<NonNullable<PluginApi["enqueueNextTurnInjection"]>>[0];
 
 type NudgeDeliveryResult =
-  | { delivered: true; path: "active-run-queue" | "next-turn-injection" }
-  | { delivered: false; reason: string };
+  | { delivered: true; path: "steer-active-run" | "active-run-queue" | "next-turn-injection" }
+  | { delivered: false; reason: string; benign?: boolean; terminal?: boolean };
 
 const SHARED_STATE_KEY = "__slackTurnPresenceSharedState";
 const DEFAULT_NUDGE_TEXT =
@@ -306,12 +320,26 @@ export async function runPresenceCheck(
       path: delivery.path,
       nudgesSent: turn.nudgesSent,
     });
+  } else if (delivery.benign) {
+    api.logger.debug?.("slack-turn-presence: skipped progress nudge", {
+      runId: turn.runId,
+      sessionKey: turn.sessionKey,
+      reason: delivery.reason,
+    });
+    closeTurn(shared, runId);
+    return;
   } else {
     api.logger.warn("slack-turn-presence: host declined progress nudge", {
       runId: turn.runId,
       sessionKey: turn.sessionKey,
       reason: delivery.reason,
     });
+    if (delivery.terminal) {
+      closeTurn(shared, runId);
+      return;
+    }
+    // Count declined attempts toward the per-turn budget so repeatMs cannot leak an immortal timer.
+    turn.nudgesSent += 1;
   }
 
   if (config.repeatMs !== null && turn.nudgesSent < config.maxNudgesPerTurn) {
@@ -327,12 +355,71 @@ async function deliverNudge(
   turn: ActiveTurn,
   config: ResolvedSlackTurnPresenceConfig,
 ): Promise<NudgeDeliveryResult> {
-  const activeSessionId = api.activeRunQueue?.resolveSessionId(turn.sessionKey);
-  if (!activeSessionId) {
-    return { delivered: false, reason: "no-active-run" };
+  const idempotencyKey = `slack-turn-presence:${turn.runId}:${turn.nudgesSent + 1}`;
+  const steer = resolveSteerActiveRunApi(api);
+  if (steer) {
+    let steerDeclineReason = "steer-active-run-declined";
+    try {
+      const result = await steer({
+        sessionKey: turn.sessionKey,
+        text: config.nudgeText,
+        idempotencyKey,
+      });
+      if (isSteerActiveRunResult(result)) {
+        if (result.steered) {
+          return { delivered: true, path: "steer-active-run" };
+        }
+        const reason = normalizeString(result.reason) ?? "steer-active-run-declined";
+        if (reason === "no_active_run" || reason === "no-active-run") {
+          return { delivered: false, reason: "no-active-run", benign: true, terminal: true };
+        }
+        if (reason === "duplicate") {
+          return { delivered: false, reason: "duplicate", benign: true, terminal: true };
+        }
+        if (reason.startsWith("blocked by") || reason === "global side effects disabled") {
+          return { delivered: false, reason, terminal: true };
+        }
+        steerDeclineReason = reason;
+      } else {
+        steerDeclineReason = "steer-active-run-invalid-result";
+      }
+    } catch (error) {
+      const errorText = stringifyError(error);
+      api.logger.warn("slack-turn-presence: active-run steering failed", {
+        runId: turn.runId,
+        sessionKey: turn.sessionKey,
+        error: errorText,
+      });
+      if (errorText.includes("is no longer loaded")) {
+        return { delivered: false, reason: "plugin-unloaded", terminal: true };
+      }
+      steerDeclineReason = "steer-active-run-error";
+    }
+
+    const enqueue = resolveInjectionApi(api);
+    if (!enqueue) {
+      return { delivered: false, reason: steerDeclineReason };
+    }
+    return enqueueNextTurnInjectionSafely(api, enqueue, turn, {
+      sessionKey: turn.sessionKey,
+      text: config.nudgeText,
+      placement: "append_context",
+      ttlMs: Math.max(config.initialDelayMs, config.repeatMs ?? config.initialDelayMs),
+      idempotencyKey,
+      metadata: buildInjectionMetadata(turn, steerDeclineReason),
+    });
   }
 
-  const queued = api.activeRunQueue?.queueMessage(activeSessionId, config.nudgeText, {
+  if (!api.activeRunQueue) {
+    return { delivered: false, reason: "no-steering-surface", terminal: true };
+  }
+
+  const activeSessionId = api.activeRunQueue.resolveSessionId(turn.sessionKey);
+  if (!activeSessionId) {
+    return { delivered: false, reason: "no-active-run", benign: true, terminal: true };
+  }
+
+  const queued = api.activeRunQueue.queueMessage(activeSessionId, config.nudgeText, {
     steeringMode: "all",
     debounceMs: 0,
     deliveryTimeoutMs: 30_000,
@@ -350,9 +437,17 @@ async function deliverNudge(
     text: config.nudgeText,
     placement: "append_context",
     ttlMs: Math.max(config.initialDelayMs, config.repeatMs ?? config.initialDelayMs),
-    idempotencyKey: `slack-turn-presence:${turn.runId}:${turn.nudgesSent + 1}`,
+    idempotencyKey,
     metadata: buildInjectionMetadata(turn, "active-run-queue-declined"),
   });
+}
+
+function isSteerActiveRunResult(result: unknown): result is SteerActiveRunResult {
+  return (
+    typeof result === "object" &&
+    result !== null &&
+    typeof (result as { steered?: unknown }).steered === "boolean"
+  );
 }
 
 async function enqueueNextTurnInjectionSafely(
@@ -517,6 +612,12 @@ function parseSlackThreadSessionKey(
     target: match.groups.target,
     thread: match.groups.thread,
   };
+}
+
+function resolveSteerActiveRunApi(
+  api: PluginApi,
+): NonNullable<NonNullable<PluginApi["session"]>["workflow"]>["steerActiveRun"] | undefined {
+  return api.session?.workflow?.steerActiveRun;
 }
 
 function resolveInjectionApi(api: PluginApi): PluginApi["enqueueNextTurnInjection"] | undefined {

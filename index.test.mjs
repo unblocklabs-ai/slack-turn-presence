@@ -103,7 +103,7 @@ describe("slack turn presence", () => {
     assert.equal(harness.injections[0].metadata.slack.threadTs, "1700000000.000100");
   });
 
-  it("declines instead of falling back when no active run is resolved", async () => {
+  it("skips quietly instead of falling back when no active run is resolved", async () => {
     const harness = createHarness({ initialDelayMs: 100 }, { activeRunSessionId: undefined });
     await startSlackRun(harness);
 
@@ -113,8 +113,9 @@ describe("slack turn presence", () => {
     assert.equal(harness.queuedMessages.length, 0);
     assert.equal(harness.injections.length, 0);
     assert.equal(harness.shared.turnsByRunId.size, 0);
-    assert.equal(harness.warnings.at(-1)?.[0], "slack-turn-presence: host declined progress nudge");
-    assert.equal(harness.warnings.at(-1)?.[1].reason, "no-active-run");
+    assert.equal(harness.warnings.length, 0);
+    assert.equal(harness.debugs.at(-1)?.[0], "slack-turn-presence: skipped progress nudge");
+    assert.equal(harness.debugs.at(-1)?.[1].reason, "no-active-run");
   });
 
   it("does not nudge at the initial threshold if a visible message was sent first", async () => {
@@ -154,7 +155,99 @@ describe("slack turn presence", () => {
     assert.equal(harness.queuedMessages.length, 0);
     assert.equal(harness.injections.length, 0);
     assert.equal(harness.shared.turnsByRunId.size, 0);
-    assert.equal(harness.warnings.at(-1)?.[1].reason, "no-active-run");
+    assert.equal(harness.warnings.length, 0);
+    assert.equal(harness.debugs.at(-1)?.[1].reason, "no-active-run");
+  });
+
+  it("uses session.workflow.steerActiveRun on OpenClaw 2026.12+ hosts", async () => {
+    const harness = createHarness({ initialDelayMs: 100 }, { useSteerActiveRun: true });
+    await startSlackRun(harness);
+
+    harness.clock.advance(100);
+    await flushAsync();
+
+    assert.equal(harness.steered.length, 1);
+    assert.deepEqual(harness.steered[0], {
+      sessionKey: SLACK_SESSION_KEY,
+      text: defaultNudgeText(),
+      idempotencyKey: "slack-turn-presence:run-1:1",
+    });
+    assert.equal(harness.queuedMessages.length, 0);
+    assert.equal(harness.injections.length, 0);
+    assert.equal(harness.warnings.length, 0);
+  });
+
+  it("closes cleanly without warning or next-turn injection when steerActiveRun reports no_active_run", async () => {
+    const harness = createHarness(
+      { initialDelayMs: 100, repeatMs: 50, maxNudgesPerTurn: 3 },
+      { useSteerActiveRun: true, steerResult: { steered: false, reason: "no_active_run" } },
+    );
+    await startSlackRun(harness);
+
+    harness.clock.advance(100);
+    await flushAsync();
+
+    assert.equal(harness.steered.length, 1);
+    assert.equal(harness.injections.length, 0);
+    assert.equal(harness.warnings.length, 0);
+    assert.equal(harness.shared.turnsByRunId.size, 0);
+    assert.equal(harness.debugs.at(-1)?.[1].reason, "no-active-run");
+  });
+
+  it("falls back to next-turn injection when steerActiveRun reports not_streaming, but not when policy-blocked", async () => {
+    const fallback = createHarness(
+      { initialDelayMs: 100 },
+      { useSteerActiveRun: true, steerResult: { steered: false, reason: "not_streaming" } },
+    );
+    await startSlackRun(fallback);
+    fallback.clock.advance(100);
+    await flushAsync();
+    assert.equal(fallback.injections.length, 1);
+    assert.equal(fallback.injections[0].metadata.fallbackReason, "not_streaming");
+
+    const blocked = createHarness(
+      { initialDelayMs: 100, repeatMs: 50, maxNudgesPerTurn: 5 },
+      {
+        useSteerActiveRun: true,
+        steerResult: {
+          steered: false,
+          reason: "blocked by plugins.entries.slack-turn-presence.hooks.allowPromptModification=false",
+        },
+      },
+    );
+    await startSlackRun(blocked);
+    blocked.clock.advance(500);
+    await flushAsync();
+    assert.equal(blocked.steered.length, 1);
+    assert.equal(blocked.injections.length, 0);
+    assert.equal(blocked.shared.turnsByRunId.size, 0);
+    assert.equal(blocked.warnings.length, 1);
+    assert.equal(blocked.warnings[0][0], "slack-turn-presence: host declined progress nudge");
+
+    const disabled = createHarness(
+      { initialDelayMs: 100, repeatMs: 50, maxNudgesPerTurn: 5 },
+      {
+        useSteerActiveRun: true,
+        steerResult: { steered: false, reason: "global side effects disabled" },
+      },
+    );
+    await startSlackRun(disabled);
+    disabled.clock.advance(500);
+    await flushAsync();
+    assert.equal(disabled.steered.length, 1);
+    assert.equal(disabled.injections.length, 0);
+    assert.equal(disabled.shared.turnsByRunId.size, 0);
+    assert.equal(disabled.warnings[0][1].reason, "global side effects disabled");
+
+    const noSurface = createHarness({ initialDelayMs: 100, repeatMs: 50, maxNudgesPerTurn: 3 });
+    delete noSurface.api.activeRunQueue;
+    await startSlackRun(noSurface);
+    noSurface.clock.advance(500);
+    await flushAsync();
+    assert.equal(noSurface.injections.length, 0);
+    assert.equal(noSurface.shared.turnsByRunId.size, 0);
+    assert.equal(noSurface.warnings.length, 1);
+    assert.equal(noSurface.warnings[0][1].reason, "no-steering-surface");
   });
 
   it("does not nudge cron, background, system, or non-Slack sessions by default", async () => {
@@ -339,31 +432,50 @@ function createHarness(pluginConfig = {}, options = {}) {
   const clock = createFakeClock();
   const injections = [];
   const queuedMessages = [];
+  const steered = [];
   const warnings = [];
+  const debugs = [];
   const activeRunSessionId =
     "activeRunSessionId" in options ? options.activeRunSessionId : "active-run-session";
   const api = {
     pluginConfig,
     logger: {
+      debug(message, meta) {
+        debugs.push([message, meta]);
+      },
       info() {},
       warn(message, meta) {
         warnings.push([message, meta]);
       },
     },
-    activeRunQueue: {
-      resolveSessionId: () => activeRunSessionId,
-      queueMessage: (sessionId, text, queueOptions) => {
-        if (options.queueMessageResult === false) {
-          return false;
+    ...(options.useSteerActiveRun
+      ? {
+          session: {
+            workflow: {
+              steerActiveRun: async (input) => {
+                steered.push(input);
+                if (options.steerError) throw options.steerError;
+                return "steerResult" in options ? options.steerResult : { steered: true, runId: "run-1" };
+              },
+            },
+          },
         }
-        queuedMessages.push({ sessionId, text, options: queueOptions });
-        return true;
-      },
-    },
+      : {
+          activeRunQueue: {
+            resolveSessionId: () => activeRunSessionId,
+            queueMessage: (sessionId, text, queueOptions) => {
+              if (options.queueMessageResult === false) {
+                return false;
+              }
+              queuedMessages.push({ sessionId, text, options: queueOptions });
+              return true;
+            },
+          },
+        }),
     on() {},
   };
   if (!options.disableInjection) {
-    api.enqueueNextTurnInjection = async (injection) => {
+    const enqueue = async (injection) => {
       injections.push(injection);
       if (options.injectionError) {
         throw options.injectionError;
@@ -373,13 +485,20 @@ function createHarness(pluginConfig = {}, options = {}) {
       }
       return { enqueued: true, id: `inj-${injections.length}`, sessionKey: injection.sessionKey };
     };
+    if (options.useSteerActiveRun) {
+      api.session.workflow.enqueueNextTurnInjection = enqueue;
+    } else {
+      api.enqueueNextTurnInjection = enqueue;
+    }
   }
   return {
     api,
     clock,
     injections,
     queuedMessages,
+    steered,
     warnings,
+    debugs,
     shared: createSharedState(clock),
   };
 }

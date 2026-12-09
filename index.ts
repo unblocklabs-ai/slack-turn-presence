@@ -13,19 +13,27 @@ export default definePluginEntry({
     "Nudges silent long-running Slack-origin agent turns to post a brief user-facing progress update.",
 
   register(api: unknown) {
-    const activeRunQueue: ActiveRunQueueApi = {
-      queueMessage: (sessionId, text, options) =>
-        typeof agentHarness.queueAgentHarnessMessage === "function"
-          ? agentHarness.queueAgentHarnessMessage(sessionId, text, options)
-          : false,
-      resolveSessionId: (sessionKey) =>
-        typeof agentHarness.resolveActiveEmbeddedRunSessionId === "function"
-          ? agentHarness.resolveActiveEmbeddedRunSessionId(sessionKey)
-          : undefined,
+    const pluginApi = api as PluginApi;
+    const legacyHarness = agentHarness as {
+      queueAgentHarnessMessage?: ActiveRunQueueApi["queueMessage"];
+      resolveActiveEmbeddedRunSessionId?: ActiveRunQueueApi["resolveSessionId"];
     };
+    const queueMessage = legacyHarness.queueAgentHarnessMessage;
+    const resolveSessionId = legacyHarness.resolveActiveEmbeddedRunSessionId;
 
-    registerSlackTurnPresenceHandlers(Object.assign(api as PluginApi, {
-      activeRunQueue,
-    }));
+    if (
+      typeof queueMessage === "function" &&
+      typeof resolveSessionId === "function" &&
+      !pluginApi.session?.workflow?.steerActiveRun
+    ) {
+      const activeRunQueue: ActiveRunQueueApi = {
+        queueMessage: (sessionId, text, options) => queueMessage(sessionId, text, options),
+        resolveSessionId: (sessionKey) => resolveSessionId(sessionKey),
+      };
+      registerSlackTurnPresenceHandlers(Object.assign(pluginApi, { activeRunQueue }));
+      return;
+    }
+
+    registerSlackTurnPresenceHandlers(pluginApi);
   },
 });
